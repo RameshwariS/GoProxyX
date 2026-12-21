@@ -1,6 +1,6 @@
 # GoProxyX — API Gateway
 
-> Go · Redis · Docker · JWT
+> Go · Redis · PostgreSQL · Docker · JWT
 
 A production-style API Gateway built in Go. Acts as the single entry point for all client requests. Instead of clients calling `user-service` or `item-service` directly, every request passes through the gateway first.
 
@@ -8,14 +8,16 @@ A production-style API Gateway built in Go. Acts as the single entry point for a
 
 ## What It Does
 
-Every request passes through four layers before reaching any service:
+Every request passes through these layers before reaching any service:
 
 | Layer | What it does |
 |---|---|
-| **Logger** | Records every request — method, path, status code, latency |
-| **Auth** | Validates the JWT token, rejects anything invalid with 401 |
-| **RateLimit** | Enforces per-user request limits via Redis token bucket |
-| **Handler** | Reverse proxies to the correct backend service |
+| **RequestID** | Gives every request a random ID, returned as `X-Request-ID` and included in every log line |
+| **Logger** | Records every request — method, path, status code, latency, request ID |
+| **Recover** | Turns a panic into a clean `500` instead of crashing the gateway |
+| **Auth** | Validates the JWT (HS256, `exp` required), rejects anything invalid with `401` |
+| **RateLimit** | Enforces per-user request limits via a Redis token bucket |
+| **Router / Proxy** | Reverse proxies to the correct backend and sets the verified `X-User-ID` header |
 
 ---
 
@@ -24,9 +26,15 @@ Every request passes through four layers before reaching any service:
 ```
 Request arrives at :3000
    │
+   ├── /health  → 200 (liveness, no auth)
+   ├── /ready   → 200 if Redis is reachable, else 503 (readiness, no auth)
+   │
+   ▼
+RequestID   ← assigns X-Request-ID
    ▼
 Logger      ← starts timer, wraps ResponseWriter
-   │
+   ▼
+Recover     ← catches panics → 500
    ▼
 Auth        ← checks JWT token
    │  ✗ invalid → 401 Unauthorized (stops here)
@@ -36,9 +44,10 @@ RateLimit   ← checks token bucket in Redis
    │  ✗ empty  → 429 Too Many Requests (stops here)
    │  ✓ tokens → deducts one token, continues
    ▼
-Handler     ← picks service based on URL path
-   ├── /users/*     → http://user-service:3002
-   └── /items/*  → http://item-service:3001
+Router      ← picks service based on URL path,
+   │          replaces any client-sent X-User-ID with the verified user_id
+   ├── /users/*  → http://user-service:3002
+   └── /items/*  → http://item-service:3001  →  PostgreSQL
    │
    ▼
 Response travels back through Logger → logged with status + latency
@@ -51,25 +60,21 @@ Response travels back through Logger → logged with status + latency
 ```
 api-gateway-project/
 ├── gateway/
-│   ├── main.go                    entry point — routing, middleware chain, server
+│   ├── main.go                    entry point — config, middleware chain, server, shutdown
+│   ├── router.go                  path-prefix router and reverse proxy
 │   ├── middleware/
+│   │   ├── request.go             request ID + panic recovery
 │   │   ├── logger.go              logs every request
 │   │   ├── auth.go                validates JWT tokens
-│   │   └── ratelimit.go           token bucket rate limiting via Redis
-│   ├── cmd/
-│   │   └── gentoken/
-│   │       └── main.go            CLI tool to generate test JWT tokens
-│   ├── go.mod
+│   │   └── ratelimit.go           token bucket rate limiting via Redis (Lua script)
+│   ├── cmd/gentoken/main.go       CLI tool to generate test JWT tokens
 │   └── Dockerfile
-├── user-service/
-│   ├── main.go                    GET /users  and  GET /users/{id}
-│   └── Dockerfile
-├── item-service/
-│   ├── main.go                    GET /items  and  GET /items/{id}
-│   └── Dockerfile
-├── docker-compose.yml             runs all 4 containers together
-└── config/
-    └── .env                       environment variable reference
+├── user-service/                  GET /users and GET /users/{id} (in-memory)
+├── item-service/                  items marketplace backed by PostgreSQL
+│   ├── migrations/001_init.up.sql schema (users, items, orders)
+│   └── seed.sql                   sample sellers and items
+├── docker-compose.yml             runs all 5 containers together
+└── .env.example                   copy to .env and fill in
 ```
 
 ---
@@ -78,9 +83,9 @@ api-gateway-project/
 
 | Tool | Version | Check |
 |---|---|---|
-| Go | 1.20+ | `go version` |
+| Go | 1.24+ | `go version` |
 | Docker | Any recent | `docker --version` |
-| Docker Compose | Any recent | `docker-compose --version` |
+| Docker Compose | v2 | `docker compose version` |
 
 ---
 
@@ -89,233 +94,196 @@ api-gateway-project/
 **1. Clone the project**
 
 ```bash
-git clone https://github.com/RameshwariS/api-gateway-project.git
-cd api-gateway-project
+git clone https://github.com/RameshwariS/GoProxyX.git
+cd GoProxyX/api-gateway-project
 ```
 
-**2. Start all containers**
+**2. Create your `.env`**
 
 ```bash
-docker-compose up --build
+cp .env.example .env
 ```
 
-You should see:
+Then set `JWT_SECRET` (at least 32 characters) and `POSTGRES_PASSWORD`. To generate a secret:
 
-```
-gateway          | Redis connected: redis:6379
-gateway          | Gateway running on :3000
-user-service     | listening on :3002
-item-service  | listening on :3001
+```bash
+openssl rand -hex 32
 ```
 
-> The gateway runs at `http://localhost:3000`
+**3. Start all containers**
+
+```bash
+docker compose up --build
+```
+
+On first start, Postgres runs the migration and seed files automatically, and `item-service` waits until Postgres is healthy. The gateway runs at `http://localhost:3000`.
+
 > All requests must go through the gateway — never call services directly.
 
 ---
 
 ## Generate a Test Token
 
-Every request (except `/health`) requires a JWT token.
+Every request (except `/health` and `/ready`) requires a JWT token. `gentoken` reads `JWT_SECRET` from the environment, so load your `.env` first:
 
 ```bash
+set -a; . ./.env; set +a
 cd gateway
-go run cmd/gentoken/main.go --user=u1 --secret=my_key
+TOKEN=$(go run ./cmd/gentoken --user=1)
 ```
-
-Copy the printed token. Use it in your requests.
 
 | Flag | Default | Description |
 |---|---|---|
-| `--user` | *(required)* | User ID to embed in the token |
-| `--secret` | `my_key` | Must match `JWT_SECRET` in docker-compose.yml |
+| `--user` | *(required)* | User ID to embed in the token. `item-service` expects a numeric ID (seeded users are `1`, `2`, `3`) |
+| `--secret` | `$JWT_SECRET` | Must match the gateway's `JWT_SECRET`; at least 32 characters |
 | `--expires` | `24h` | How long the token is valid |
-
-Generate tokens for different users:
-
-```bash
-go run cmd/gentoken/main.go --user=alice --secret=my_key
-go run cmd/gentoken/main.go --user=bob   --secret=my_key
-```
 
 ---
 
 ## API Endpoints
 
-### Health Check
-No token needed.
+### Health and readiness (no token)
 ```bash
-curl http://localhost:3000/health
-# → 200 OK
+curl -i http://localhost:3000/health   # liveness  → 200
+curl -i http://localhost:3000/ready    # readiness → 200, or 503 if Redis is down
 ```
 
----
-
-### Get All Users
+### Users
 ```bash
-TOKEN="paste_your_token_here"
-
 curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/users
-```
-Response:
-```json
-[
-  { "id": 1, "name": "Alice" },
-  { "id": 2, "name": "Bob" }
-]
-```
-
----
-
-### Get a Specific User
-```bash
 curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/users/1
 ```
-Response:
 ```json
-{ "id": 1, "name": "Alice" }
+[{ "id": 1, "name": "Alice" }, { "id": 2, "name": "Bob" }]
 ```
 
----
-
-### Get All Products
+### Items
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/items
+# list items on sale (optional: ?q=search&limit=20)
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:3000/items?limit=2"
+
+# get one item
+curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/items/1
+
+# create an item (seller = the user in your token)
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"title":"Old camera","description":"Works fine","price_jpy":5000}' \
+  http://localhost:3000/items
+
+# buy an item (buyer = the user in your token)
+curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost:3000/items/3/purchase
 ```
-Response:
 ```json
-[
-  { "id": 1, "name": "Phone" },
-  { "id": 2, "name": "Laptop" }
-]
+{ "id": 1, "item_id": 3, "buyer_id": 1, "price_jpy": 4800, "created_at": "..." }
 ```
 
----
-
-### Get a Specific Product
-```bash
-curl -H "Authorization: Bearer $TOKEN" http://localhost:3000/items/2
-```
-Response:
-```json
-{ "id": 2, "name": "Laptop" }
-```
+Purchase errors: `403 own_item` (you are the seller), `409 already_sold`, `404 not_found`.
 
 ---
 
 ## Testing Every Feature
 
-**Test 1 — No token (expect 401)**
+**Unit tests**
+```bash
+cd gateway && go test ./...
+```
+
+**1 — No token (expect 401)**
 ```bash
 curl -i http://localhost:3000/users
-# → 401 Unauthorized
 ```
 
-**Test 2 — Invalid token (expect 401)**
+**2 — Invalid token (expect 401)**
 ```bash
 curl -i -H "Authorization: Bearer faketoken" http://localhost:3000/users
-# → 401 Unauthorized
 ```
 
-**Test 3 — Valid token (expect 200)**
+**3 — Valid token (expect 200)**
 ```bash
-TOKEN=$(go run cmd/gentoken/main.go --user=u1 --secret=my_key)
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:3000/users
-# → 200 OK
 ```
 
-**Test 4 — Rate limit (expect 429 after 10 requests)**
+**4 — Identity cannot be spoofed**
+
+The gateway overwrites `X-User-ID` with the user from the token, so this request is treated as user `1`, not `2`:
+```bash
+curl -i -X POST -H "X-User-ID: 2" -H "Authorization: Bearer $TOKEN" \
+  http://localhost:3000/items/1/purchase
+```
+
+**5 — Rate limit (expect 429 after 10 requests)**
 ```bash
 for i in $(seq 1 15); do
-  STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
-    -H "Authorization: Bearer $TOKEN" \
-    http://localhost:3000/users)
-  echo "Request $i → $STATUS"
-done
-```
-Expected:
-```
-Request 1  → 200
-Request 2  → 200
-...
-Request 10 → 200
-Request 11 → 429
-Request 12 → 429
-...
-Request 15 → 429
+  printf "%s " $(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: Bearer $TOKEN" http://localhost:3000/users)
+done; echo
+# 200 200 200 200 200 200 200 200 200 200 429 429 429 429 429
 ```
 
-**Test 5 — Check rate limit headers**
+**6 — Rate limit headers**
 ```bash
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:3000/users
-```
-Look for:
-```
-X-RateLimit-Limit: 10
-X-RateLimit-Remaining: 9
+# X-RateLimit-Limit: 10
+# X-RateLimit-Remaining: 9
 ```
 
-**Test 6 — Inspect Redis directly**
+**7 — Inspect Redis directly**
 ```bash
-docker-compose exec redis redis-cli
-HGETALL ratelimit:user:u1
-```
-You will see:
-```
-tokens      → 0
-last_refill → 1720000000.523
+docker compose exec redis redis-cli HGETALL ratelimit:user:1
 ```
 
-**Test 7 — Wait and retry**
+**8 — Wait and retry**
 ```bash
 sleep 5    # bucket refills at 2 tokens/sec — full again after 5 seconds
 curl -i -H "Authorization: Bearer $TOKEN" http://localhost:3000/users
-# → 200 OK again
+```
+
+**9 — Redis down (fail-open)**
+```bash
+docker compose stop redis
+curl -i -H "Authorization: Bearer $TOKEN" http://localhost:3000/users   # still 200, rate limiting disabled
+curl -i http://localhost:3000/ready                                     # 503
+docker compose start redis
 ```
 
 ---
 
 ## Environment Variables
 
-Set these variables in `api-gateway-project/.env` (copy `.env.example` as a starting point). Docker Compose passes them into the gateway container:
+Set these in `api-gateway-project/.env` (copy `.env.example`):
 
-| Variable | Requirement | Description |
+| Variable | Used by | Description |
 |---|---|---|
-| `JWT_SECRET` | Required | Secret key for signing and verifying JWT tokens; use at least 32 characters |
-| `REDIS_ADDR` | Required | Redis address, such as `redis:6379` inside Docker |
-| `USER_SERVICE_URL` | Required | User service URL, such as `http://user-service:3002` inside Docker |
-| `ITEM_SERVICE_URL` | Required | Product service URL, such as `http://item-service:3001` inside Docker |
+| `JWT_SECRET` | gateway, gentoken | Secret for signing and verifying JWTs; at least 32 characters |
+| `REDIS_ADDR` | gateway | Redis address, e.g. `redis:6379` |
+| `USER_SERVICE_URL` | gateway | e.g. `http://user-service:3002` |
+| `ITEM_SERVICE_URL` | gateway | e.g. `http://item-service:3001` |
+| `POSTGRES_USER` | postgres, item-service | Database user |
+| `POSTGRES_PASSWORD` | postgres, item-service | Database password |
+| `POSTGRES_DB` | postgres, item-service | Database name |
 
-> **Never commit real secrets to git.**
-> Generate a secret with `openssl rand -hex 32` and use the same value when generating JWT tokens.
+`item-service` gets `DATABASE_URL` built from the three `POSTGRES_*` values in `docker-compose.yml`.
+
+> **Never commit `.env`.** It is already in `.gitignore`.
 
 ---
 
 ## Rate Limiting
 
-Uses the **Token Bucket** algorithm. Each user gets their own bucket in Redis.
+Uses the **Token Bucket** algorithm. Each user gets their own bucket in Redis, updated atomically by a Lua script that uses Redis's own clock (`TIME`), so every gateway replica sees the same time.
 
 | Setting | Value | Meaning |
 |---|---|---|
 | Max tokens | 10 | Bucket capacity — max requests in a burst |
 | Refill rate | 2.0 / second | Tokens added per second |
 | Redis key | `ratelimit:user:{id}` | One bucket per user |
-| Key TTL | 3600 seconds | Inactive buckets auto-delete after 1 hour |
-
-**Response headers on every allowed request:**
-```
-X-RateLimit-Limit: 10
-X-RateLimit-Remaining: 7
-```
-
-**Response headers on 429:**
-```
-Retry-After: 1
-```
+| Key TTL | 10 seconds | `ceil(max / rate) × 2` — an idle bucket would be full by then anyway |
+| Redis timeout | 50 ms | Per-request limit on the Redis call |
+| On Redis failure | Fail open | Requests are allowed; switch `FailOpen` to `false` to return `503` instead |
 
 **Reset a user's bucket for testing:**
 ```bash
-docker-compose exec redis redis-cli
-DEL ratelimit:user:u1
+docker compose exec redis redis-cli DEL ratelimit:user:1
 ```
 
 ---
@@ -324,33 +292,22 @@ DEL ratelimit:user:u1
 
 | Status | Cause | Fix |
 |---|---|---|
-| `401` | Missing or invalid JWT token | Generate a token with the gentoken tool |
-| `429` | Rate limit exceeded | Wait for bucket to refill — check `Retry-After` header |
-| `404` | URL path has no matching route | Only `/users`, `/items`, `/health` are valid |
-| `502` | Backend service is down | Check if user-service or item-service container is running |
+| `401` | Missing, invalid or expired JWT | Generate a token with `gentoken` using the same `JWT_SECRET` |
+| `429` | Rate limit exceeded | Wait — check the `Retry-After` header |
+| `404` | URL path has no matching route | Only `/users`, `/items`, `/health`, `/ready` are valid |
+| `502` | Backend service is down | Check `docker compose ps` |
+| `401 unauthenticated` from items | Token's `user_id` isn't numeric | Use `--user=1` (not `u1`) for item endpoints |
 
 ---
 
 ## Useful Docker Commands
 
 ```bash
-# Build and start all containers
-docker-compose up --build
-
-# Stop all containers
-docker-compose down
-
-# See gateway logs
-docker-compose logs gateway
-
-# Follow gateway logs live
-docker-compose logs -f gateway
-
-# Stop one service (to test 502 handling)
-docker-compose stop user-service
-
-# Open Redis CLI
-docker-compose exec redis redis-cli
+docker compose up --build        # build and start everything
+docker compose logs -f gateway   # follow gateway logs
+docker compose stop user-service # test 502 handling
+docker compose exec redis redis-cli
+docker compose exec postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
 ---
@@ -358,38 +315,27 @@ docker-compose exec redis redis-cli
 ## Middleware Order Explained
 
 ```
-Logger → Auth → RateLimit → Handler
+RequestID → Logger → Recover → Auth → RateLimit → Router
 ```
 
 | Position | Middleware | Why here |
 |---|---|---|
-| 1st (outermost) | Logger | Must wrap everything to log ALL outcomes including 401s and 429s |
-| 2nd | Auth | Must run before RateLimit — RateLimit needs user_id that Auth puts in context |
-| 3rd | RateLimit | Must run before Handler — no point forwarding a request you'll reject |
-| 4th (innermost) | Handler | Only reached if Auth and RateLimit both passed |
+| 1st | RequestID | So the ID is available to every later log line |
+| 2nd | Logger | Wraps everything to log ALL outcomes including 401s, 429s and panics |
+| 3rd | Recover | Inside Logger, so a panic is still timed and logged as a clean 500 |
+| 4th | Auth | Must run before RateLimit — RateLimit needs the user_id Auth puts in context |
+| 5th | RateLimit | Must run before the proxy — no point forwarding a request you'll reject |
+| 6th | Router | Only reached if Auth and RateLimit both passed |
 
-**How Auth passes user_id to RateLimit:**
-
-Go's request `context` is a key-value bag that travels with every request. Auth stores the user ID in it. RateLimit reads it out.
-
-```go
-// Auth stores:
-context.WithValue(r.Context(), "user_id", "u1")
-
-// RateLimit reads:
-r.Context().Value("user_id").(string)
-```
+**How Auth passes user_id along:** Go's request `context` travels with every request. Auth stores the user ID under a private key type, and other code reads it with `middleware.UserIDFrom(ctx)`. The proxy then copies it into the `X-User-ID` header for backends.
 
 ---
 
 ## How to Stop
 
 ```bash
-# Stop all containers (data preserved)
-docker-compose down
-
-# Stop and delete all data including Redis contents
-docker-compose down -v
+docker compose down      # stop all containers (data preserved)
+docker compose down -v   # also delete Redis/Postgres data; schema + seed re-run on next start
 ```
 
-The gateway shuts down gracefully — it finishes any in-progress requests before stopping.
+The gateway shuts down gracefully on `SIGTERM` — it finishes in-progress requests (up to 10 s) before stopping.

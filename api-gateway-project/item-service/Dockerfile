@@ -7,5 +7,5 @@ RUN CGO_ENABLED=0 go build -o /out/item-service .
  
 FROM alpine:3.20
 COPY --from=builder /out/item-service /item-service
-EXPOSE 3003
+EXPOSE 3001
 ENTRYPOINT ["/item-service"]
